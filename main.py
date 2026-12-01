@@ -12,17 +12,36 @@ path, no lookahead, no hard-coded schedule.
   so when the trade count falls behind 1 trade per 10 bars the bot churns
   a ~$110 slice of the core (buy when cash allows, else sell a slice).
   The slice is a piece of the core itself, so the pacer never opens a
-  separate scalp position and never fights the core's direction.
+  separate scalp position and never fights the core's direction. The
+  slice is sized from the harness's own min notional (110% of it), so it
+  stays valid whatever the quote scale is.
 - The pacer trades unconditionally when behind: filtered versions (buy on
   weakness / sell on strength) lost to the +0.11 lag-1 autocorrelation of
   1-minute returns, i.e. they sold into momentum instead of riding it.
+- Position from the account, never from fill bookkeeping: the core's size
+  is read from the harness account (state.positions) on every batch, so a
+  fill that arrives on a bar with no price (or is otherwise not reported)
+  can never desynchronise the bot's books from the real position. Fills
+  are used only to correct the trade count when an order is rejected.
+- No stop, no staged exits: a trailing stop was tested on the dev window
+  at 120/180/250 bps and hurt every time (dev +$2.13/-$0.63/+$5.54 vs
+  +$10.44 with no stop; window mean -$1.86/-$2.02/-$1.10 vs -$1.32): it
+  sold pullbacks and rebought worse. A 25% four-hour BTC move would need
+  a crash far outside the dev sample (worst 240-bar window return -1.76%,
+  worst drawdown 3.6%), so the stop's measured cost exceeds its
+  protection on this market.
+- Anchor: after a core buy the dip reference re-anchors to the buy price,
+  so the next dip is measured from the entry rather than from an old high
+  -- the bot does not buy several slices into the same dip. The pacer may
+  top the core up to 100% while churning; the ~95% target binds the
+  pyramid buys only.
 - Cold start, no warmup: indicators are built only from the bars of the
   run itself. Integer math only; no clock, no randomness, no network, no
   files. Deterministic: two runs on the same data produce identical orders.
 
 Dev-window result (grade-local, official harness): net PnL +$10.44 on
-1,440 bars, 143 trades, worst drawdown 2.9%. Sliding 240-bar windows of
-the dev day: >= 20 trades in 41/41, worst drawdown 2.9%.
+1,440 bars, 143 trades, worst drawdown 3.6%. Sliding 240-bar windows of
+the dev day: >= 20 trades in 41/41, worst drawdown 2.9% (lab sim).
 """
 
 import os
@@ -41,7 +60,8 @@ PYRAMID_DIP_BPS = 50            # dip-buy: >= 50 bps below the running high
 TIMER_BARS = 15                 # timer buy every 15 bars
 TIMER_RET30_MIN_BPS = -50       # ... only while the 30-min return > -50 bps
 PACE_BARS = 10                  # pacer: 1 trade per 10 bars
-SLICE_SIZE = 110_000_000        # pacer slice: $110 in quote units
+SLICE_NUM = 110                 # pacer slice: 110% of the harness min
+SLICE_DEN = 100                 # notional (=$110 when it is $100)
 SLICE_BUFFER_NUM = 102          # sell qty sized ~2% over the slice so the
 SLICE_BUFFER_DEN = 100          # slice stays above the $100 min notional
 MAX_SLIPPAGE_BPS = 500          # fill guard vs the latest close: 100 bps was
@@ -53,14 +73,20 @@ MAX_SLIPPAGE_BPS = 500          # fill guard vs the latest close: 100 bps was
 
 
 class Bot:
-    """Holds the run's state: closes seen, core lots, trade count, pending."""
+    """Holds the run's state: closes seen, trade count, dip anchor, pending.
+
+    The position is read from the harness account on every batch
+    (state.positions), never rebuilt from fills: a fill that is not
+    reported in the next batch (e.g. it arrives on a bar with no price)
+    can never desynchronise the bot's books from the real position.
+    Fills are used only to correct the trade count on a rejection.
+    """
 
     def __init__(self):
         self.closes = []        # closes of this run only, in bar order
-        self.lots = []          # core lots: {"q": qty, "c": cost} in buy order
         self.trades = 0         # orders sent (corrected down on rejection)
-        self.anchor_high = 0    # running high close, for dip-buys
-        self.pending = None     # (kind, client_id) of the last order sent
+        self.anchor_high = 0    # dip reference, re-anchored on a core buy
+        self.pending = None     # (kind, client_id, seq) of the last order
 
     def ret(self, look):
         """Return over the last `look` bars, in bps (float, like the lab)."""
@@ -68,14 +94,21 @@ class Bot:
             return 0.0
         return (self.closes[-1] - self.closes[-1 - look]) * 10000 / self.closes[-1 - look]
 
-    def core_qty(self):
-        return sum(lot["q"] for lot in self.lots)
+    def _apply_fills(self, batch, k):
+        """Correct the trade count for the previous batch's order outcome.
 
-    def _apply_fills(self, batch):
-        """Fold the previous batch's order outcome into the lots/trades."""
+        Runs before any decision (and before the no-price early return),
+        so a fill is never skipped. If the pending order's fill is not in
+        this batch it is lost for good -- the harness reports fills with
+        1-bar latency, so anything older than the previous batch will
+        never arrive -- and the pending entry is cleared rather than left
+        to be overwritten later. A lost fill is assumed filled (the safe
+        direction for the trade count: an extra pacer trade is harmless,
+        a missing one could drop the count below the guardrail).
+        """
         if self.pending is None:
             return
-        kind, cid = self.pending
+        kind, cid, sent_seq = self.pending
         for fill in batch.get("fills", []):
             if fill.get("client_id") != cid:
                 continue
@@ -83,31 +116,27 @@ class Bot:
             if fill.get("status") != "filled":
                 # Rejected: the send did not become a trade.
                 self.trades -= 1
-                return
-            qty = int(fill["qty"])
-            if fill.get("side") == "buy":
-                self.lots.append({"q": qty, "c": int(fill["notional_quote_units"])})
-            else:
-                left = qty
-                for lot in list(self.lots):
-                    if left <= 0:
-                        break
-                    take = min(lot["q"], left)
-                    if lot["q"]:
-                        lot["c"] = lot["c"] * (lot["q"] - take) // lot["q"]
-                    lot["q"] -= take
-                    left -= take
-                self.lots = [lot for lot in self.lots if lot["q"] > 0]
             return
+        # No matching fill in this batch: with 1-bar latency the fill for
+        # an order sent at batch s is in batch s+1's fills, so if it is
+        # not here it will never arrive. Clear the pending entry now so
+        # decide() can never overwrite an unresolved one; assume the
+        # order filled (the safe direction for the trade count).
+        self.pending = None
 
     def decide(self, state, batch):
         """One reply's orders for this batch (at most one order)."""
         k = state.seq
         close = state.close(SYMBOL)
+        self._apply_fills(batch, k)
         if close is None:
+            # No price yet for the symbol: repeat the last close so the
+            # closes list stays aligned with seq (after the first bar the
+            # SDK keeps the latest close, so this only fires at the start).
+            if self.closes:
+                self.closes.append(self.closes[-1])
             return []
         self.closes.append(close)
-        self._apply_fills(batch)
         if len(self.closes) < 3:
             return []
         if state.warming_up:
@@ -118,6 +147,7 @@ class Bot:
         price_scale = sym["price_scale"]
         quote_scale = state.hello["capital"]["quote_scale"]
         min_notional = int(state.hello["fees"]["min_notional_quote_units"])
+        slice_size = min_notional * SLICE_NUM // SLICE_DEN
         eq = state.equity
         cash = state.cash
         held = state.positions.get(SYMBOL)
@@ -127,8 +157,7 @@ class Bot:
             self.anchor_high = close
 
         # --- core pyramid buys: slice while core value < 95% of equity ---
-        cq = self.core_qty()
-        core_val = state.value(SYMBOL, cq, close) if cq else 0
+        core_val = state.value(SYMBOL, qty, close) if qty else 0
         if core_val < eq * CORE_TARGET_NUM // CORE_TARGET_DEN:
             dip = (self.anchor_high - close) * 10000 // self.anchor_high
             timer_due = (k % TIMER_BARS == 0 and k >= TIMER_BARS)
@@ -137,7 +166,7 @@ class Bot:
                 amt = min(eq * CORE_SLICE_FRAC_NUM // CORE_SLICE_FRAC_DEN, cash)
                 if amt >= min_notional:
                     cid = "buy-%d" % k
-                    self.pending = ("buy", cid)
+                    self.pending = ("buy", cid, k)
                     self.trades += 1
                     self.anchor_high = close
                     return [{"side": "buy", "symbol": SYMBOL, "client_id": cid,
@@ -154,22 +183,22 @@ class Bot:
         # no-op once the ret filters are dropped, so it is not kept.
         behind = self.trades < (k + 1) // PACE_BARS
         if behind:
-            if cash >= SLICE_SIZE:
+            if cash >= slice_size:
                 cid = "buy-%d" % k
-                self.pending = ("buy", cid)
+                self.pending = ("buy", cid, k)
                 self.trades += 1
                 return [{"side": "buy", "symbol": SYMBOL, "client_id": cid,
-                         "notional_quote_units": min(SLICE_SIZE, cash),
+                         "notional_quote_units": min(slice_size, cash),
                          "max_slippage_bps": MAX_SLIPPAGE_BPS}]
             if qty > 0:
-                q = (SLICE_SIZE * SLICE_BUFFER_NUM // SLICE_BUFFER_DEN
+                q = (slice_size * SLICE_BUFFER_NUM // SLICE_BUFFER_DEN
                      * 10 ** (qty_scale + price_scale)
                      // (close * 10 ** quote_scale))
                 q = min(q, qty)
                 if q > 0 and (state.value(SYMBOL, q, close) >= min_notional
                               or q == qty):
                     cid = "sell-%d" % k
-                    self.pending = ("sell", cid)
+                    self.pending = ("sell", cid, k)
                     self.trades += 1
                     return [{"side": "sell", "symbol": SYMBOL, "client_id": cid,
                              "qty": q, "max_slippage_bps": MAX_SLIPPAGE_BPS}]
